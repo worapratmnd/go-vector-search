@@ -1,0 +1,288 @@
+// main.go
+package main_bak
+
+import (
+	"bufio"
+	"crypto/md5"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const Dim = 128 // ต้องตรงกับชุดข้อมูล
+
+// -------- Data Model --------
+
+// StringList supports unmarshalling from either a JSON array of strings
+// or a JSON string that itself contains a Python/JSON-like list representation.
+type StringList []string
+
+func (s *StringList) UnmarshalJSON(b []byte) error {
+	// Case 1: Proper JSON array
+	var direct []string
+	if err := json.Unmarshal(b, &direct); err == nil {
+		*s = direct
+		return nil
+	}
+
+	// Case 2: JSON string containing list-like content
+	var asString string
+	if err := json.Unmarshal(b, &asString); err == nil {
+		content := strings.TrimSpace(asString)
+
+		// If looks like a list, try to coerce into valid JSON then unmarshal
+		if strings.HasPrefix(content, "[") && strings.HasSuffix(content, "]") {
+			// Convert single quotes to double quotes to make it valid JSON
+			jsonish := strings.ReplaceAll(content, "'", "\"")
+			var arr []string
+			if err := json.Unmarshal([]byte(jsonish), &arr); err == nil {
+				*s = arr
+				return nil
+			}
+		}
+
+		// Fallback: split by comma
+		trimmed := strings.Trim(content, "[]")
+		if trimmed == "" {
+			*s = nil
+			return nil
+		}
+		parts := strings.Split(trimmed, ",")
+		result := make([]string, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			p = strings.Trim(p, "\"'")
+			if p != "" {
+				result = append(result, p)
+			}
+		}
+		*s = result
+		return nil
+	}
+
+	// Allow null
+	if string(b) == "null" {
+		*s = nil
+		return nil
+	}
+	return fmt.Errorf("StringList: unsupported format: %s", string(b))
+}
+
+// Float64List supports unmarshalling from either a JSON array of numbers
+// or a JSON string that contains a list representation, e.g., "[0.1, 0.2]".
+type Float64List []float64
+
+func (f *Float64List) UnmarshalJSON(b []byte) error {
+	// Case 1: Proper JSON array
+	var direct []float64
+	if err := json.Unmarshal(b, &direct); err == nil {
+		*f = direct
+		return nil
+	}
+
+	// Case 2: JSON string containing list-like content
+	var asString string
+	if err := json.Unmarshal(b, &asString); err == nil {
+		content := strings.TrimSpace(asString)
+		if strings.HasPrefix(content, "[") && strings.HasSuffix(content, "]") {
+			// First, try to unmarshal as-is (it may already be valid JSON of numbers)
+			var arr []float64
+			if err := json.Unmarshal([]byte(content), &arr); err == nil {
+				*f = arr
+				return nil
+			}
+		}
+
+		// Fallback: manual parse by splitting
+		trimmed := strings.Trim(content, "[]")
+		if trimmed == "" {
+			*f = nil
+			return nil
+		}
+		parts := strings.Split(trimmed, ",")
+		result := make([]float64, 0, len(parts))
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			// Strip quotes if any
+			p = strings.Trim(p, "\"'")
+			x, err := strconv.ParseFloat(p, 64)
+			if err != nil {
+				return fmt.Errorf("Float64List: invalid number %q: %w", p, err)
+			}
+			result = append(result, x)
+		}
+		*f = result
+		return nil
+	}
+
+	// Allow null
+	if string(b) == "null" {
+		*f = nil
+		return nil
+	}
+	return fmt.Errorf("Float64List: unsupported format: %s", string(b))
+}
+
+type rawRecord struct {
+	ID        int         `json:"id"`
+	Title     string      `json:"title"`
+	Content   string      `json:"content"`
+	Category  string      `json:"category"`
+	Tags      StringList  `json:"tags"`
+	Lang      string      `json:"lang"`
+	Source    string      `json:"source"`
+	URL       string      `json:"url"`
+	CreatedAt string      `json:"created_at"`
+	Vector    Float64List `json:"vector"`     // อ่านเป็น float64 ก่อน (รองรับรูปแบบสตริง)
+	VectorDim int         `json:"vector_dim"` // 128
+}
+
+type Record struct {
+	ID        int
+	Title     string
+	Content   string
+	Category  string
+	Tags      []string
+	URL       string
+	Vector    []float32
+	VectorDim int
+}
+
+type scored struct {
+	Rec   Record
+	Score float64
+}
+
+// -------- Tokenize & Text->Vector (ให้เหมือนชุดข้อมูล) --------
+// ตัดอักขระที่ไม่ใช่ตัวอักษร/ตัวเลข/ช่องว่าง/underscore ออก แล้ว lower-case
+var nonWord = regexp.MustCompile(`[^\p{L}\p{N}_\s]+`)
+
+func tokenize(s string) []string {
+	s = nonWord.ReplaceAllString(s, " ")
+	parts := strings.Fields(strings.ToLower(s))
+	return parts
+}
+
+func textToVec(text string) []float32 {
+	v := make([]float32, Dim)
+	toks := tokenize(text)
+	if len(toks) == 0 {
+		return v
+	}
+	for _, t := range toks {
+		sum := md5.Sum([]byte(t))
+		// ใช้ 8 ไบต์แรกของ md5 เป็นค่าแฮช แล้ว mod ด้วย Dim
+		idx := int(binary.BigEndian.Uint64(sum[:8]) % uint64(Dim))
+		v[idx] += 1
+	}
+	// L2 normalize
+	var norm float64
+	for _, x := range v {
+		norm += float64(x) * float64(x)
+	}
+	norm = math.Sqrt(norm)
+	if norm > 0 {
+		inv := float32(1.0 / norm)
+		for i := range v {
+			v[i] *= inv
+		}
+	}
+	return v
+}
+
+func cosine(a, b []float32) float64 {
+	var s float64
+	for i := 0; i < Dim; i++ {
+		s += float64(a[i] * b[i])
+	}
+	return s // a,b ถูก normalize แล้ว => นี่คือ cosine
+}
+
+// -------- Load JSONL --------
+func loadJSONL(path string) ([]Record, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	// กันกรณีบรรทัดยาว
+	sc.Buffer(make([]byte, 0, 1024), 10*1024*1024)
+
+	var out []Record
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(strings.TrimSpace(string(line))) == 0 {
+			continue
+		}
+		var rr rawRecord
+		if err := json.Unmarshal(line, &rr); err != nil {
+			fmt.Println("line", string(line))
+			fmt.Println("err", err.Error())
+			return nil, fmt.Errorf("decode JSONL: %w", err)
+		}
+		vec := make([]float32, len(rr.Vector))
+		for i, x := range rr.Vector {
+			vec[i] = float32(x)
+		}
+		out = append(out, Record{
+			ID:        rr.ID,
+			Title:     rr.Title,
+			Content:   rr.Content,
+			Category:  rr.Category,
+			Tags:      rr.Tags,
+			URL:       rr.URL,
+			Vector:    vec,
+			VectorDim: rr.VectorDim,
+		})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// -------- Search (linear scan เหมาะกับ 100 เรคคอร์ด) --------
+func search(recs []Record, query string, topK int) []scored {
+	qv := textToVec(query)
+	res := make([]scored, 0, len(recs))
+	for _, r := range recs {
+		score := cosine(qv, r.Vector)
+		res = append(res, scored{Rec: r, Score: score})
+	}
+	sort.Slice(res, func(i, j int) bool { return res[i].Score > res[j].Score })
+	if topK > len(res) {
+		topK = len(res)
+	}
+	return res[:topK]
+}
+
+func main() {
+	dataPath := flag.String("data", "vector_sample_100.jsonl", "path to JSONL data")
+	query := flag.String("q", "ร้านอาหารญี่ปุ่น อร่อย coffee menu review", "search query")
+	k := flag.Int("k", 5, "top K results")
+	flag.Parse()
+
+	recs, err := loadJSONL(*dataPath)
+	if err != nil {
+		log.Fatalf("load data: %v", err)
+	}
+
+	results := search(recs, *query, *k)
+	for i, r := range results {
+		fmt.Printf("%d) score=%.4f | id=%d | %s\n   %s\n   %s\n\n",
+			i+1, r.Score, r.Rec.ID, r.Rec.Category, r.Rec.Title, r.Rec.URL)
+	}
+}
